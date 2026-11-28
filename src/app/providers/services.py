@@ -141,6 +141,8 @@ def api_request(
     data=None,
     headers=None,
     response_format="json",
+    *,
+    retry_rate_limit=True,
 ):
     """Make a request to the API and return the response.
 
@@ -152,6 +154,7 @@ def api_request(
         data: Raw data for POST
         headers: Request headers
         response_format: "json" (default) or "xml" for XML parsing
+        retry_rate_limit: Whether to wait and retry after HTTP 429
 
     Returns:
         Parsed JSON dict or ElementTree for XML
@@ -183,7 +186,7 @@ def api_request(
         status_code = error_resp.status_code
 
         # handle rate limiting
-        if status_code == requests.codes.too_many_requests:
+        if retry_rate_limit and status_code == requests.codes.too_many_requests:
             seconds_to_wait = int(error_resp.headers.get("Retry-After", 5))
             logger.warning("Rate limited, waiting %s seconds", seconds_to_wait)
             time.sleep(seconds_to_wait + 3)

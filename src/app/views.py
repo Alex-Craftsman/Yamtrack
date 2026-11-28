@@ -19,9 +19,9 @@ from django.utils.dateparse import parse_date
 from django.utils.text import slugify
 from django.utils.timezone import datetime
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
+from kombu.exceptions import OperationalError
 
-from app import config, helpers, history_processor
-from app import release_approval
+from app import config, helpers, history_processor, release_approval, tasks
 from app import statistics as stats
 from app.forms import EpisodeForm, ManualItemForm, get_form_class
 from app.models import (
@@ -29,11 +29,11 @@ from app.models import (
     BasicMedia,
     Item,
     MediaTypes,
+    ReleaseApprovalCandidate,
+    ReleaseApprovalItem,
     Season,
     Sources,
     Status,
-    ReleaseApprovalCandidate,
-    ReleaseApprovalItem,
     UserMessage,
 )
 from app.providers import manual, services, tmdb
@@ -378,8 +378,8 @@ def release_approval_candidate_context(request, item):
         "grab_url": reverse(grab_route, kwargs={"tmdb_id": item.tmdb_id}),
         "media_label": media_label,
         "service_label": service_label,
-        "requested_seasons": release_approval_requested_seasons(item),
-        "search_seasons": release_approval_search_seasons(item, item.movie_data),
+        "requested_seasons": tasks.release_approval_requested_seasons(item),
+        "search_seasons": tasks.release_approval_search_seasons(item, item.movie_data),
         "downloaded_summary": downloaded_summary,
     }
 
@@ -586,43 +586,6 @@ def release_candidate_languages(candidate):
     }
 
 
-def release_approval_requested_seasons(item):
-    """Return requested season numbers from a Seerr TV request."""
-    seasons = (item.request_data or {}).get("seasons") or []
-    return [
-        season.get("seasonNumber")
-        for season in seasons
-        if season.get("seasonNumber") is not None
-    ]
-
-
-def release_approval_search_seasons(item, media):
-    """Return requested TV seasons that still need files and should be searched."""
-    if item.media_type != ReleaseApprovalItem.MediaType.TV:
-        return []
-
-    requested = {
-        season
-        for season in release_approval_requested_seasons(item)
-        if season and season > 0
-    }
-    if not requested:
-        return []
-
-    seasons_by_number = {
-        season.get("seasonNumber"): season
-        for season in (media or {}).get("seasons", [])
-    }
-    missing = []
-    for season_number in sorted(requested):
-        stats = (seasons_by_number.get(season_number) or {}).get("statistics") or {}
-        episode_count = int(stats.get("episodeCount") or 0)
-        file_count = int(stats.get("episodeFileCount") or 0)
-        if episode_count <= 0 or file_count < episode_count:
-            missing.append(season_number)
-    return missing
-
-
 def release_approval_downloaded_summary(item):
     """Build a compact downloaded-files summary for an already handled request."""
     if not item.radarr_movie_id:
@@ -664,7 +627,7 @@ def release_approval_downloaded_summary(item):
     files = release_approval.sonarr_episode_files(item.radarr_movie_id)
     requested = {
         season
-        for season in release_approval_requested_seasons(item)
+        for season in tasks.release_approval_requested_seasons(item)
         if season and season > 0
     }
     if requested:
@@ -733,8 +696,7 @@ def release_approval_refresh_movie(request, tmdb_id):
     item.movie_data = movie
     item.has_file = bool(movie.get("hasFile"))
     item.save(update_fields=["movie_data", "has_file", "synced_at"])
-    sync_release_approval_candidates(item, movie)
-    messages.success(request, "Release candidates refreshed.")
+    refresh_release_approval_candidates(request, item, movie)
     return redirect("release_approval_movie", tmdb_id=tmdb_id)
 
 
@@ -760,119 +722,23 @@ def release_approval_refresh_tv(request, tmdb_id):
         (series.get("statistics") or {}).get("episodeFileCount"),
     )
     item.save(update_fields=["movie_data", "has_file", "synced_at"])
-    sync_release_approval_candidates(item, series)
-    messages.success(request, "Release candidates refreshed.")
+    refresh_release_approval_candidates(request, item, series)
     return redirect("release_approval_tv", tmdb_id=tmdb_id)
 
 
-def sync_release_approval_candidates(item, movie):
-    """Sync and score Arr release candidates into Yamtrack."""
-    releases = release_approval_releases(item, movie)
-    scored = release_approval.score_releases(movie, releases)
-    seen = set()
-
-    for candidate in scored:
-        release = candidate["release"]
-        score = candidate["score"]
-        identity = candidate["identity"]
-        seen.add(identity)
-        quality = ((release.get("quality") or {}).get("quality") or {}).get("name") or ""
-        ReleaseApprovalCandidate.objects.update_or_create(
-            item=item,
-            identity=identity,
-            defaults={
-                "title": release_approval.release_display_title(movie, release),
-                "indexer": release.get("indexer") or "",
-                "info_url": release.get("infoUrl") or "",
-                "quality": quality,
-                "size": int(release.get("size") or 0),
-                "seeders": int(release.get("seeders") or 0),
-                "score": score.score,
-                "verdict": score.verdict,
-                "score_reasons": score.reasons,
-                "score_warnings": score.warnings,
-                "release_data": release,
-            },
-        )
-
-    item.candidates.filter(
-        status=ReleaseApprovalCandidate.Status.PENDING,
-    ).exclude(identity__in=seen).delete()
-
-
-def release_approval_releases(item, media):
-    """Fetch release candidates for a release approval item."""
-    if item.media_type == ReleaseApprovalItem.MediaType.TV:
-        releases = []
-        season_numbers = release_approval_search_seasons(item, media)
-        if season_numbers:
-            for season_number in season_numbers:
-                try:
-                    releases.extend(
-                        release_approval.sonarr_releases(
-                            media["id"],
-                            season_number,
-                            timeout=20,
-                        ),
-                    )
-                except release_approval.ReleaseApprovalError:
-                    logger.warning(
-                        "Sonarr TV search failed for tmdb:%s season:%s; using Prowlarr fallback.",
-                        item.tmdb_id,
-                        season_number,
-                    )
-            if releases:
-                return releases
-            return release_approval_prowlarr_fallback_releases(item, media)
-        return []
-    return release_approval.radarr_releases(media["id"])
-
-
-def release_approval_prowlarr_fallback_releases(item, media):
-    """Fetch generic Prowlarr TV candidates when Sonarr season search is empty."""
-    queries = release_approval_fallback_queries(item, media)
-    seen = set()
-    releases = []
-    for query in queries:
-        try:
-            results = release_approval.prowlarr_search(query)
-        except release_approval.ReleaseApprovalError:
-            logger.exception("Prowlarr fallback failed for %s", query)
-            continue
-        for result in results:
-            identity = release_approval.release_identity(result)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            result["source"] = "prowlarr_generic"
-            result["rejected"] = False
-            result["rejections"] = []
-            result["languages"] = result.get("languages") or []
-            releases.append(result)
-    return releases
-
-
-def release_approval_fallback_queries(item, media):
-    """Return title queries for Prowlarr fallback search."""
-    values = [
-        media.get("title"),
-        media.get("originalTitle"),
-        item.title,
-        *[
-            alt.get("title")
-            for alt in media.get("alternateTitles", [])
-            if alt.get("title")
-        ],
-    ]
-    queries = []
-    seen = set()
-    for value in values:
-        value = (value or "").strip()
-        if not value or value.lower() in seen:
-            continue
-        seen.add(value.lower())
-        queries.append(value)
-    return queries
+def refresh_release_approval_candidates(request, item, media):
+    """Refresh candidates and show the search result to the requester."""
+    try:
+        tasks.sync_release_approval_item_candidates(item, media)
+    except release_approval.ReleaseApprovalError as error:
+        if (
+            item.media_type != ReleaseApprovalItem.MediaType.MOVIE
+            or settings.RELEASE_APPROVAL_MOVIE_SEARCH != "prowlarr"
+        ):
+            raise
+        messages.error(request, str(error))
+    else:
+        messages.success(request, "Release candidates refreshed.")
 
 
 @require_POST
@@ -900,17 +766,7 @@ def release_approval_grab_movie(request, tmdb_id):
     if not redirect_url.startswith(f"/release-approval/movie/{tmdb_id}"):
         redirect_url = reverse("release_approval_movie", kwargs={"tmdb_id": tmdb_id})
 
-    candidate.status = ReleaseApprovalCandidate.Status.GRABBING
-    candidate.grab_error = ""
-    candidate.save(update_fields=["status", "grab_error", "synced_at"])
-
-    from app.tasks import grab_release_approval_candidate
-
-    grab_release_approval_candidate.delay(
-        candidate.id,
-        request.user.id if request.user.is_authenticated else None,
-    )
-    messages.success(request, "Release approval queued.")
+    queue_release_approval_candidate(request, candidate)
     return redirect(redirect_url)
 
 
@@ -939,18 +795,35 @@ def release_approval_grab_tv(request, tmdb_id):
     if not redirect_url.startswith(f"/release-approval/tv/{tmdb_id}"):
         redirect_url = reverse("release_approval_tv", kwargs={"tmdb_id": tmdb_id})
 
-    candidate.status = ReleaseApprovalCandidate.Status.GRABBING
-    candidate.grab_error = ""
-    candidate.save(update_fields=["status", "grab_error", "synced_at"])
-
-    from app.tasks import grab_release_approval_candidate
-
-    grab_release_approval_candidate.delay(
-        candidate.id,
-        request.user.id if request.user.is_authenticated else None,
-    )
-    messages.success(request, "Release approval queued.")
+    queue_release_approval_candidate(request, candidate)
     return redirect(redirect_url)
+
+
+def queue_release_approval_candidate(request, candidate):
+    """Queue the candidate once after switching it to the grabbing state."""
+    status = ReleaseApprovalCandidate.Status
+    changed = ReleaseApprovalCandidate.objects.filter(
+        pk=candidate.pk,
+        status__in=[status.PENDING, status.FAILED],
+    ).update(status=status.GRABBING, grab_error="", synced_at=timezone.now())
+    if not changed:
+        return
+    try:
+        tasks.grab_release_approval_candidate.delay(candidate.pk, request.user.pk)
+    except OperationalError:
+        msg = "Release approval could not be queued. Try again."
+        grabbing = ReleaseApprovalCandidate.objects.filter(
+            pk=candidate.pk,
+            status=status.GRABBING,
+        )
+        grabbing.update(
+            status=status.FAILED,
+            grab_error=msg,
+            synced_at=timezone.now(),
+        )
+        messages.error(request, msg)
+        return
+    messages.success(request, "Release approval queued.")
 
 
 @require_POST

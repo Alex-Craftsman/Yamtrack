@@ -517,6 +517,7 @@ QBIT_PASS = config(
     default=secret("QBIT_PASS_FILE", default=""),
 )
 QBIT_SONARR_CATEGORY = config("QBIT_SONARR_CATEGORY", default="tv-sonarr")
+QBIT_RADARR_CATEGORY = config("QBIT_RADARR_CATEGORY", default="radarr")
 RELEASE_APPROVAL_REQUEST_TAKE = config(
     "RELEASE_APPROVAL_REQUEST_TAKE",
     default=100,
@@ -527,6 +528,45 @@ RELEASE_APPROVAL_SYNC_CANDIDATES_LIMIT = config(
     default=3,
     cast=int,
 )
+
+
+def release_approval_movie_search(value: str) -> str:
+    """Validate the configured movie release search source."""
+    if value not in {"prowlarr", "radarr"}:
+        msg = "RELEASE_APPROVAL_MOVIE_SEARCH must be prowlarr or radarr."
+        raise ImproperlyConfigured(msg)
+    return value
+
+
+RELEASE_APPROVAL_MOVIE_SEARCH = config(
+    "RELEASE_APPROVAL_MOVIE_SEARCH",
+    default="prowlarr" if PROWLARR_URL and PROWLARR_API_KEY else "radarr",
+    cast=release_approval_movie_search,
+)
+RELEASE_APPROVAL_MAX_QUERIES = config(
+    "RELEASE_APPROVAL_MAX_QUERIES",
+    default=3,
+    cast=int,
+)
+if RELEASE_APPROVAL_MAX_QUERIES < 1:
+    msg = "RELEASE_APPROVAL_MAX_QUERIES must be at least 1."
+    raise ImproperlyConfigured(msg)
+RELEASE_APPROVAL_CANDIDATE_RESEARCH_HOURS = config(
+    "RELEASE_APPROVAL_CANDIDATE_RESEARCH_HOURS",
+    default=6,
+    cast=int,
+)
+if RELEASE_APPROVAL_CANDIDATE_RESEARCH_HOURS < 0:
+    msg = "RELEASE_APPROVAL_CANDIDATE_RESEARCH_HOURS cannot be negative."
+    raise ImproperlyConfigured(msg)
+RELEASE_APPROVAL_MOVIE_CATEGORIES = config(
+    "RELEASE_APPROVAL_MOVIE_CATEGORIES",
+    default="2000",
+    cast=Csv(cast=int),
+)
+if not RELEASE_APPROVAL_MOVIE_CATEGORIES:
+    msg = "RELEASE_APPROVAL_MOVIE_CATEGORIES must contain at least one category."
+    raise ImproperlyConfigured(msg)
 
 ANILIST_ID = config(
     "ANILIST_ID",

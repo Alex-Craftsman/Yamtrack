@@ -336,6 +336,31 @@ class Metadata(TestCase):
         self.assertEqual(response["details"]["country"], None)
         self.assertEqual(response["details"]["languages"], None)
 
+    @patch("app.providers.tmdb.services.api_request")
+    def test_movie_collection_rate_limit_does_not_cache_incomplete_metadata(self, api):
+        """Leave the regular movie cache empty if a lookup skipped a 429 retry."""
+        with Path(mock_path / "metadata_movie_unknown.json").open() as file:
+            movie_response = json.load(file)
+        movie_response["belongs_to_collection"] = {"id": 123}
+        rate_limited = requests.Response()
+        rate_limited.status_code = 429
+        collection = {
+            "name": "Collection",
+            "parts": [{"id": 456, "title": "Another Movie", "poster_path": None}],
+        }
+        api.side_effect = [
+            movie_response,
+            requests.HTTPError(response=rate_limited),
+            movie_response,
+            collection,
+        ]
+
+        localized = tmdb.movie("123456789", retry_rate_limit=False)
+        self.assertEqual(localized["title"], "Unknown Movie")
+        metadata = tmdb.movie("123456789")
+        self.assertEqual(metadata["related"]["Collection"][0]["media_id"], 456)
+        self.assertEqual(api.call_count, 4)
+
     def test_games(self):
         """Test the metadata method for games."""
         response = igdb.game("1942")

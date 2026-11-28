@@ -151,7 +151,7 @@ def find(external_id, external_source):
     return data
 
 
-def movie(media_id):
+def movie(media_id, *, retry_rate_limit=True):
     """Return the metadata for the selected movie from The Movie Database."""
     cache_key = f"{Sources.TMDB.value}_{MediaTypes.MOVIE.value}_{media_id}"
     data = cache.get(cache_key)
@@ -163,6 +163,8 @@ def movie(media_id):
             **base_params,
             "append_to_response": ",".join(appends),
         }
+        rate_limit_options = {} if retry_rate_limit else {"retry_rate_limit": False}
+        cacheable = True
 
         try:
             response = services.api_request(
@@ -170,6 +172,7 @@ def movie(media_id):
                 "GET",
                 url,
                 params=params,
+                **rate_limit_options,
             )
 
             if response.get("belongs_to_collection", {}) is not None and (
@@ -181,13 +184,26 @@ def movie(media_id):
                         "GET",
                         f"{base_url}/collection/{collection_id}",
                         params={**base_params},
+                        **rate_limit_options,
                     )
                 except requests.exceptions.HTTPError as error:
-                    logger.warning("Failed to get collection: %s", error)
+                    logger.warning(
+                        "Failed to get TMDB collection %s (%s)",
+                        collection_id,
+                        type(error).__name__,
+                    )
+                    upstream = error.response
+                    cacheable = (
+                        retry_rate_limit
+                        or upstream is None
+                        or upstream.status_code != requests.codes.too_many_requests
+                    )
                     collection_response = {}
             else:
                 collection_response = {}
         except requests.exceptions.HTTPError as error:
+            if not retry_rate_limit:
+                raise
             handle_error(error)
 
         # Filter out collection items from recommendations, to avoid duplicates
@@ -245,7 +261,8 @@ def movie(media_id):
             "providers": response.get("watch/providers", {}).get("results", {}),
         }
 
-        cache.set(cache_key, data)
+        if cacheable:
+            cache.set(cache_key, data)
 
     return data
 

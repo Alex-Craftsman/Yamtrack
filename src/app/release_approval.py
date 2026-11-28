@@ -5,14 +5,31 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from html import unescape
+from http import HTTPStatus
 from typing import Any
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 import requests
 from django.conf import settings
 
+REVIEW_SCORE_THRESHOLD = 40
+RELEASE_RESOLUTION = r"(?:2160p|1080p|720p|480p|4k|uhd)"
+PROWLARR_RELEASE_SUFFIX = re.compile(
+    r"^[)\]]?\s*(?:(?:bdrip|brrip|bluray|web[- .]?dl|webrip)(?:-hevc)?\s+)?"
+    rf"{RELEASE_RESOLUTION}(?:-[\w.-]+|\s+от\s+[\w.-]+(?:\s+[\w.-]+){{0,2}})?"
+    r"(?:\s*\|\s*(?:[DPA][12]?|3D-Video)(?:\s*,\s*[DPA][12]?)*)?\s*$",
+    re.IGNORECASE,
+)
+
 
 class ReleaseApprovalError(Exception):
     """Raised when an upstream release approval API call fails."""
+
+    def __init__(self, message: str, *, status_code: int | None = None):
+        """Store a safe message and the upstream HTTP status when available."""
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def clean_title(value: str | None) -> str:
@@ -35,7 +52,7 @@ def title_aliases(movie: dict[str, Any]) -> list[str]:
         movie.get("originalTitle"),
         *[
             alt.get("title")
-            for alt in movie.get("alternateTitles", [])
+            for alt in (movie.get("alternateTitles") or [])
             if alt.get("title")
         ],
     ]
@@ -96,7 +113,30 @@ def strip_mapped_movie_prefix(title: str, movie: dict[str, Any]) -> str:
 
 def release_display_title(movie: dict[str, Any], release: dict[str, Any]) -> str:
     """Return the title Yamtrack should show and score for a release."""
-    return strip_mapped_movie_prefix(release.get("title") or "", movie)
+    title = release.get("title") or ""
+    if release.get("source") == "prowlarr_movie":
+        return title
+    return strip_mapped_movie_prefix(title, movie)
+
+
+def redact_api_keys(message: str) -> str:
+    """Redact API keys in URLs and upstream error bodies."""
+    message = re.sub(
+        r"(?i)(\bapi[-_]?key(?:=|%3d))[^&\s\"'<>,\\]+",
+        r"\1[redacted]",
+        message,
+    )
+    key_settings = (
+        "SEERR_API_KEY",
+        "RADARR_API_KEY",
+        "SONARR_API_KEY",
+        "PROWLARR_API_KEY",
+    )
+    for name in key_settings:
+        if key := getattr(settings, name, ""):
+            for value in {key, quote(key, safe=""), quote_plus(key, safe="")}:
+                message = message.replace(value, "[redacted]")
+    return message
 
 
 def request_json(
@@ -121,15 +161,14 @@ def request_json(
             timeout=timeout,
         )
         response.raise_for_status()
+        return response.json() if response.content else None
     except requests.RequestException as error:
         msg = f"{method} {url} failed: {error}"
-        if getattr(error, "response", None) is not None:
-            msg += f" {error.response.text[:500]}"
-        raise ReleaseApprovalError(msg) from error
-
-    if not response.content:
-        return None
-    return response.json()
+        upstream = error.response
+        status = upstream.status_code if upstream is not None else None
+        if upstream is not None:
+            msg += f" {redact_api_keys(upstream.text)[:500]}"
+        raise ReleaseApprovalError(redact_api_keys(msg), status_code=status) from None
 
 
 def is_configured() -> bool:
@@ -319,7 +358,8 @@ def prowlarr_request(
 ) -> Any:
     """Call Prowlarr API."""
     if not settings.PROWLARR_URL or not settings.PROWLARR_API_KEY:
-        raise ReleaseApprovalError("Prowlarr is not configured.")
+        msg = "Prowlarr is not configured."
+        raise ReleaseApprovalError(msg)
 
     query = {"apikey": settings.PROWLARR_API_KEY}
     if params:
@@ -332,73 +372,157 @@ def prowlarr_request(
     )
 
 
-def prowlarr_search(query: str, limit: int = 50) -> list[dict[str, Any]]:
-    """Run a generic Prowlarr search."""
+def prowlarr_search(
+    query: str,
+    limit: int = 50,
+    *,
+    search_type: str = "search",
+    categories: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Run a Prowlarr search, optionally restricted to the given categories."""
     query = (query or "").strip()
     if not query:
         return []
-    return prowlarr_request(
+    params = {"query": query, "type": search_type, "limit": limit}
+    if categories is not None:
+        params["categories"] = categories
+    releases = prowlarr_request(
         "GET",
         "search",
-        params={"query": query, "type": "search", "limit": limit},
+        params=params,
         timeout=90,
     )
+    if not isinstance(releases, list):
+        msg = "Prowlarr returned an invalid release list."
+        raise ReleaseApprovalError(msg)
+    return releases
 
 
 def qbit_add_torrent_url(download_url: str, category: str) -> Any:
     """Download a torrent via Yamtrack and add it to qBittorrent."""
     if not settings.QBIT_URL:
-        raise ReleaseApprovalError("qBittorrent is not configured.")
+        msg = "qBittorrent is not configured."
+        raise ReleaseApprovalError(msg)
 
     download_url = normalize_internal_prowlarr_url(download_url)
     try:
         session = requests.Session()
         session.trust_env = False
-        if settings.QBIT_USER or settings.QBIT_PASS:
-            login = session.post(
-                f"{settings.QBIT_URL.rstrip('/')}/api/v2/auth/login",
-                data={"username": settings.QBIT_USER, "password": settings.QBIT_PASS},
-                timeout=30,
-            )
-            login.raise_for_status()
-            if login.status_code != 204 and login.text.strip().lower() != "ok.":
-                raise ReleaseApprovalError(f"qBittorrent login failed: {login.text[:200]}")
+        qbit_login(session)
+
+        if download_url.startswith("magnet:"):
+            return qbit_submit_torrent(session, download_url, category)
 
         torrent_response = session.get(download_url, timeout=90)
         torrent_response.raise_for_status()
         content_type = (torrent_response.headers.get("content-type") or "").lower()
         content = torrent_response.content or b""
         if not content.startswith(b"d") or b"<rss" in content[:200].lower():
-            raise ReleaseApprovalError(
+            msg = (
                 "Prowlarr did not return a torrent file: "
                 f"status={torrent_response.status_code}, "
-                f"content-type={content_type}, "
-                f"body={content[:200]!r}",
+                f"content-type={content_type}"
             )
-        add_response = session.post(
-            f"{settings.QBIT_URL.rstrip('/')}/api/v2/torrents/add",
-            data={"category": category},
-            files={
-                "torrents": (
-                    "release.torrent",
-                    torrent_response.content,
-                    "application/x-bittorrent",
-                ),
-            },
-            timeout=60,
-        )
-        add_response.raise_for_status()
-        if add_response.text.strip().lower() not in {"", "ok."}:
-            raise ReleaseApprovalError(
-                f"qBittorrent rejected the torrent: {add_response.text[:500]}",
-            )
+            raise ReleaseApprovalError(msg)
+        return qbit_submit_torrent(session, content, category)
     except requests.RequestException as error:
-        msg = f"qBittorrent add failed: {error}"
-        if getattr(error, "response", None) is not None:
-            msg += f" {error.response.text[:500]}"
-        raise ReleaseApprovalError(msg) from error
+        failure = download_http_error("qBittorrent add", error)
+        raise failure from None
 
-    return add_response.text
+
+def qbit_submit_torrent(
+    session: requests.Session,
+    torrent: str | bytes,
+    category: str,
+) -> str:
+    """Send a magnet URI or torrent file to the configured qBittorrent client."""
+    data = {"category": category}
+    files = None
+    if isinstance(torrent, str):
+        data["urls"] = torrent
+    else:
+        files = {"torrents": ("release.torrent", torrent, "application/x-bittorrent")}
+    response = session.post(
+        f"{settings.QBIT_URL.rstrip('/')}/api/v2/torrents/add",
+        data=data,
+        files=files,
+        timeout=60,
+    )
+    qbit_check_add_response(response)
+    return response.text
+
+
+def qbit_login(session: requests.Session) -> None:
+    """Authenticate a qBittorrent API session when credentials are configured."""
+    if not settings.QBIT_USER and not settings.QBIT_PASS:
+        return
+
+    login = session.post(
+        f"{settings.QBIT_URL.rstrip('/')}/api/v2/auth/login",
+        data={"username": settings.QBIT_USER, "password": settings.QBIT_PASS},
+        timeout=30,
+    )
+    login.raise_for_status()
+    if (
+        login.status_code != HTTPStatus.NO_CONTENT
+        and login.text.strip().lower() != "ok."
+    ):
+        msg = "qBittorrent login failed."
+        raise ReleaseApprovalError(msg)
+
+
+def qbit_check_add_response(response: requests.Response) -> None:
+    """Validate qBittorrent's add response."""
+    response.raise_for_status()
+    response_text = response.text.strip()
+    if response_text.lower() in {"", "ok."}:
+        return
+
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict) and int(payload.get("success_count") or 0) > 0:
+        return
+
+    msg = "qBittorrent rejected the torrent."
+    raise ReleaseApprovalError(msg)
+
+
+def prowlarr_release_download_urls(release: dict[str, Any]) -> list[str]:
+    """Return usable download URLs for a Prowlarr release, preferring magnets."""
+    urls = []
+    for key in ("magnetUrl", "downloadUrl"):
+        value = (release.get(key) or "").strip()
+        if value:
+            urls.append(value)
+
+    info_url = (release.get("infoUrl") or release.get("commentUrl") or "").strip()
+    if info_url:
+        magnet_url = extract_magnet_url(info_url)
+        if magnet_url:
+            urls.insert(0, magnet_url)
+
+    return list(dict.fromkeys(urls))
+
+
+def extract_magnet_url(info_url: str) -> str:
+    """Extract a magnet URL from a release details page."""
+    try:
+        session = requests.Session()
+        session.trust_env = False
+        response = session.get(info_url, timeout=30)
+        response.raise_for_status()
+    except requests.RequestException:
+        return ""
+
+    match = re.search(
+        r'href=["\'](magnet:\?xt=[^"\']+)',
+        response.text,
+        flags=re.IGNORECASE,
+    )
+    return unescape(match.group(1)) if match else ""
 
 
 def normalize_internal_prowlarr_url(url: str) -> str:
@@ -410,6 +534,140 @@ def normalize_internal_prowlarr_url(url: str) -> str:
         settings.PROWLARR_URL.rstrip("/"),
         url or "",
     )
+
+
+def validated_magnet_url(value: str) -> str:
+    """Return a magnet with a valid info hash and without embedded API keys."""
+    if not value.startswith("magnet:?") or re.search(r"[\x00-\x20\x7f#]", value):
+        return ""
+    query = value.removeprefix("magnet:?")
+    decoded = unquote(query)
+    if redact_api_keys(decoded) != decoded:
+        return ""
+    hashes = parse_qs(query).get("xt", [])
+    hash_pattern = r"urn:(?:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})|btmh:1220[a-f0-9]{64})"
+    if hashes and all(re.fullmatch(hash_pattern, xt, re.IGNORECASE) for xt in hashes):
+        return value
+    return ""
+
+
+def prowlarr_proxy_params(value: str, indexer_id: int | None) -> tuple[str, str] | None:
+    """Read a download path and opaque token from the configured Prowlarr origin."""
+    if not settings.PROWLARR_URL or not settings.PROWLARR_API_KEY:
+        return None
+    base = urlsplit(settings.PROWLARR_URL)
+    try:
+        url = urlsplit(normalize_internal_prowlarr_url(value))
+    except ValueError:
+        return None
+    if (url.scheme, url.netloc) != (base.scheme, base.netloc) or url.fragment:
+        return None
+    path = url.path.removeprefix(base.path.rstrip("/"))
+    match = re.fullmatch(r"/([1-9][0-9]*)/download", path)
+    links = parse_qs(url.query).get("link", [])
+    if (
+        match is None
+        or len(links) != 1
+        or not re.fullmatch(r"[\w-]+", links[0], re.ASCII)
+    ):
+        return None
+    if indexer_id is not None and str(indexer_id) != match[1]:
+        return None
+    return path, links[0]
+
+
+def download_http_error(
+    action: str,
+    error: requests.RequestException,
+) -> ReleaseApprovalError:
+    """Summarize a download request error without its URL or response body."""
+    status = error.response.status_code if error.response is not None else None
+    detail = f"HTTP {status}" if status is not None else type(error).__name__
+    return ReleaseApprovalError(f"{action} failed ({detail}).", status_code=status)
+
+
+def fetch_prowlarr_torrent(path: str, link: str) -> str | bytes:
+    """Read a torrent file or magnet from the configured Prowlarr download endpoint."""
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(
+                f"{settings.PROWLARR_URL.rstrip('/')}{path}",
+                params={
+                    "apikey": settings.PROWLARR_API_KEY,
+                    "link": link,
+                    "file": "release",
+                },
+                allow_redirects=False,
+                stream=True,
+                timeout=90,
+            ) as response:
+                response.raise_for_status()
+                return read_prowlarr_torrent(response)
+    except requests.RequestException as error:
+        failure = download_http_error("Prowlarr torrent download", error)
+        raise failure from None
+
+
+def read_prowlarr_torrent(response: requests.Response) -> str | bytes:
+    """Read a verified magnet redirect or a bounded torrent response."""
+    if response.is_redirect:
+        if magnet := validated_magnet_url(response.headers.get("Location", "")):
+            return magnet
+        msg = "Prowlarr returned an unsupported download redirect."
+        raise ReleaseApprovalError(msg)
+
+    content_type = response.headers.get("Content-Type", "").partition(";")[0]
+    if content_type.strip().lower() != "application/x-bittorrent":
+        msg = "Prowlarr did not return a torrent file."
+        raise ReleaseApprovalError(msg)
+    content = bytearray()
+    max_torrent_size = 16 * 1024 * 1024
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        content.extend(chunk)
+        if len(content) > max_torrent_size:
+            msg = "Prowlarr returned a torrent file larger than 16 MiB."
+            raise ReleaseApprovalError(msg)
+    if not content.startswith(b"d") or not content.endswith(b"e"):
+        msg = "Prowlarr returned an invalid torrent file."
+        raise ReleaseApprovalError(msg)
+    return bytes(content)
+
+
+def prowlarr_movie_torrent(release: dict[str, Any]) -> str | bytes:
+    """Resolve the selected movie release through its trusted download references."""
+    urls = dict.fromkeys(release.get(key) or "" for key in ("magnetUrl", "downloadUrl"))
+    for url in urls:
+        if magnet := validated_magnet_url(url):
+            return magnet
+
+    last_error = None
+    for url in urls:
+        if proxy := prowlarr_proxy_params(url, release.get("indexerId")):
+            try:
+                return fetch_prowlarr_torrent(*proxy)
+            except ReleaseApprovalError as error:
+                last_error = error
+    if last_error is not None:
+        raise last_error
+    msg = "Prowlarr candidate has no supported torrent download URL."
+    raise ReleaseApprovalError(msg)
+
+
+def grab_prowlarr_movie_release(release: dict[str, Any]) -> str:
+    """Add the Prowlarr movie torrent to qBittorrent in Radarr's category."""
+    if not settings.QBIT_URL:
+        msg = "qBittorrent is not configured."
+        raise ReleaseApprovalError(msg)
+    torrent = prowlarr_movie_torrent(release)
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            qbit_login(session)
+            return qbit_submit_torrent(session, torrent, settings.QBIT_RADARR_CATEGORY)
+    except requests.RequestException as error:
+        failure = download_http_error("qBittorrent add", error)
+        raise failure from None
 
 
 def grab_release(release: dict[str, Any]) -> Any:
@@ -462,6 +720,52 @@ class ReleaseScore:
     verdict: str
     reasons: list[str]
     warnings: list[str]
+
+
+def is_prowlarr_release_suffix(title: str, year_end: int) -> bool:
+    """Recognize tracker metadata appended directly to the release year."""
+    suffix = title[year_end:].strip()
+    if PROWLARR_RELEASE_SUFFIX.fullmatch(suffix):
+        return True
+
+    tags, separator, audio = suffix.partition("]")
+    return bool(
+        separator
+        and suffix.startswith(",")
+        and re.search(r"\[(?:19|20)\d{2}$", title[:year_end])
+        and re.search(rf"\b{RELEASE_RESOLUTION}\b", tags, re.IGNORECASE)
+        and (
+            not audio.strip()
+            or re.match(
+                r"\s*(?:dub|mvo|dvo|avo|vo|original|sub)\b",
+                audio,
+                re.IGNORECASE,
+            )
+        )
+    )
+
+
+def second_title_after_year(
+    title: str,
+    aliases: list[str],
+    *,
+    prowlarr_movie: bool,
+) -> str:
+    """Return the first words that may name a second movie after the year."""
+    year = re.search(r"\b(?:19\d{2}|20\d{2})\b", title)
+    if not year or (prowlarr_movie and is_prowlarr_release_suffix(title, year.end())):
+        return ""
+
+    tail = clean_title(title[year.end() :])
+    words = [
+        word
+        for word in tail.split()[:5]
+        if word not in {"web", "dl", "uhd", "hdr", "rip"}
+    ]
+    head = " ".join(words[:3])
+    if head and not any(head in alias or alias in head for alias in aliases):
+        return head
+    return ""
 
 
 def score_release(movie: dict[str, Any], release: dict[str, Any]) -> ReleaseScore:
@@ -541,21 +845,13 @@ def score_release(movie: dict[str, Any], release: dict[str, Any]) -> ReleaseScor
                 + ", ".join(unknown_slash_parts[:2]),
             )
 
-        year_tail = re.split(r"\b(?:19\d{2}|20\d{2})\b", title, maxsplit=1)
-        if len(year_tail) == 2:
-            tail = clean_title(year_tail[1])
-            tail_words = [
-                word
-                for word in tail.split()[:5]
-                if word not in {"web", "dl", "uhd", "hdr", "rip"}
-            ]
-            if tail_words:
-                tail_head = " ".join(tail_words[:3])
-                if tail_head and not any(
-                    tail_head in valid or valid in tail_head for valid in valid_titles
-                ):
-                    score -= 45
-                    warnings.append(f"possible second title after year: {tail_head}")
+        if tail_head := second_title_after_year(
+            title,
+            valid_titles,
+            prowlarr_movie=release.get("source") == "prowlarr_movie",
+        ):
+            score -= 45
+            warnings.append(f"possible second title after year: {tail_head}")
 
         genres = [genre.lower() for genre in movie.get("genres", [])]
         if "horror" not in genres and re.search(r"\b(ужасы|horror)\b", title, re.I):
@@ -584,7 +880,7 @@ def score_release(movie: dict[str, Any], release: dict[str, Any]) -> ReleaseScor
 
     if score >= 100 and not warnings:
         verdict = "High confidence"
-    elif score >= 40:
+    elif score >= REVIEW_SCORE_THRESHOLD:
         verdict = "Review"
     else:
         verdict = "Suspicious"

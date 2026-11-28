@@ -23,6 +23,16 @@ This page outlines the environment variables used in the YamTrack project.
 | `HARDCOVER_API` | Hardcover API key for books. A default key is provided, but it's recommended to get your own as it has a low rate limit. Custom values must include the `Bearer ` prefix.                                                                              |
 | `COMICVINE_API` | ComicVine API key for comics. A default key is provided, but it's recommended to get your own as it has a low rate limit.                                                                                                                             |
 
+## Release Approval
+
+| Name | Notes |
+| ---- | ----- |
+| `RELEASE_APPROVAL_MOVIE_SEARCH` | Search Prowlarr (`prowlarr`) or Radarr (`radarr`) for movie candidates. Defaults to `prowlarr` when `PROWLARR_URL` and `PROWLARR_API_KEY` are set and `radarr` otherwise. |
+| `RELEASE_APPROVAL_MAX_QUERIES` | Maximum number of Prowlarr title queries per search for a movie or a TV fallback. Defaults to `3`. Must be at least `1`. |
+| `RELEASE_APPROVAL_CANDIDATE_RESEARCH_HOURS` | Hours between background candidate searches for an item, including empty or failed searches. Defaults to `6`. Set to `0` to disable the delay. Manual refresh always searches immediately. |
+| `RELEASE_APPROVAL_MOVIE_CATEGORIES` | Comma-separated Prowlarr categories for movie searches. Defaults to `2000` (Movies). |
+| `QBIT_RADARR_CATEGORY` | qBittorrent category for approved Prowlarr movie releases. Defaults to `radarr`. Match the category configured in Radarr. If Radarr cannot match a completed torrent to the movie, choose the movie and quality in Radarr's Manual Import and use Copy/Hardlink to keep seeding. |
+
 ## Media Import
 
 See [media-imports](media-imports.md).

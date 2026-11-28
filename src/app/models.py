@@ -1949,6 +1949,7 @@ class ReleaseApprovalItem(models.Model):
     request_data = models.JSONField()
     movie_data = models.JSONField(default=dict)
     dismissed_at = models.DateTimeField(null=True, blank=True)
+    candidates_searched_at = models.DateTimeField(null=True, blank=True, db_index=True)
     synced_at = models.DateTimeField(auto_now=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
