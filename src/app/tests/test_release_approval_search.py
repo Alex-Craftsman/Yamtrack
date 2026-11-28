@@ -152,6 +152,23 @@ def upstream_response(status=200, *, headers=None, body=b""):
     return response
 
 
+def adapter_send(*responses):
+    """Return responses bound to their requests, as HTTPAdapter.build_response does.
+
+    requests resolves the next redirect hop even with allow_redirects=False and
+    reads response.request while doing so.
+    """
+    queue = list(responses)
+
+    def send(request, **_kwargs):
+        response = queue.pop(0)
+        response.request = request
+        response.url = request.url
+        return response
+
+    return send
+
+
 @override_settings(
     PROWLARR_URL="http://prowlarr:9696",
     PROWLARR_API_KEY="private-prowlarr-key",
@@ -178,10 +195,10 @@ class ProwlarrTransportTests(SimpleTestCase):
     @patch("requests.adapters.HTTPAdapter.send")
     def test_proxied_magnet(self, send):
         """Redeem a magnet proxy with the configured key and pass only the magnet."""
-        send.side_effect = [
+        send.side_effect = adapter_send(
             upstream_response(301, headers={"Location": MAGNET}),
             upstream_response(body=b"Ok."),
-        ]
+        )
         release_approval.grab_prowlarr_movie_release(
             {"magnetUrl": PROXY, "indexerId": 9}
         )
@@ -250,8 +267,8 @@ class ProwlarrTransportTests(SimpleTestCase):
     @patch("requests.adapters.HTTPAdapter.send")
     def test_does_not_follow_http_redirect(self, send):
         """Reject redirects to a web URL before any other HTTP request is made."""
-        send.return_value = upstream_response(
-            302, headers={"Location": "http://other.test/file"}
+        send.side_effect = adapter_send(
+            upstream_response(302, headers={"Location": "http://other.test/file"})
         )
         with self.assertRaisesMessage(
             release_approval.ReleaseApprovalError, "download redirect"

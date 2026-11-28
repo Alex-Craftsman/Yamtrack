@@ -1,7 +1,8 @@
+import gc
 import multiprocessing
 import os
 
-bind = "localhost:8001"
+bind = "localhost:23847"
 preload_app = True
 timeout = 200
 max_requests = 500
@@ -13,3 +14,8 @@ threads = int(os.getenv("GUNICORN_THREADS", 4))
 
 accesslog = "-"
 errorlog = "-"
+
+
+def pre_fork(server, worker):  # noqa: ARG001
+    """Freeze preloaded objects so the forked worker keeps sharing their memory."""
+    gc.freeze()

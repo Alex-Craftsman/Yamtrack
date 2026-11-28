@@ -136,5 +136,6 @@ urlpatterns = [
         views.release_approval_grab_tv,
         name="release_approval_grab_tv",
     ),
+    path("journal", views.journal, name="journal"),
     path("serviceworker.js", views.service_worker, name="service_worker"),
 ]
